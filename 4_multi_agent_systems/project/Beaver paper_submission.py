@@ -12,6 +12,8 @@ import os
 import time
 import dotenv
 import ast
+import base64
+from pathlib import Path
 from sqlalchemy.sql import text
 from datetime import datetime, timedelta
 from typing import Dict, Any, Union, Optional, List, Literal
@@ -31,18 +33,16 @@ from pydantic_ai.models.openai import OpenAIChatModel
 from pydantic_ai.providers.ollama import OllamaProvider
 
 
-file_dir = "/Users/muthusankar/Documents/Muthu/Learning/Udacity/Agentic AI/Course 4/agentic-ai-c4-exercises-demos/project/"
-os.chdir(file_dir)
+PROJECT_DIR = Path(__file__).resolve().parent
+dotenv.load_dotenv(PROJECT_DIR / ".env")
+dotenv.load_dotenv(PROJECT_DIR.parent / ".env")
 
 USE_OLLAMA=False
 
-dotenv.load_dotenv(dotenv_path='../.env')
-openai_api_key = "voc-67012629315876644718376998b9cb0c2a48.66955593"
-print(openai_api_key)
-
-# openai_api_key = os.getenv("OPENAI_API_KEY")
-# if not openai_api_key:
-#     raise ValueError("OPENAI_API_KEY not found in .env")
+udacity_openai_api_key = os.getenv("UDACITY_OPENAI_API_KEY")
+openai_api_key = udacity_openai_api_key or os.getenv("OPENAI_API_KEY")
+if not USE_OLLAMA and not openai_api_key:
+    raise ValueError("Set UDACITY_OPENAI_API_KEY or OPENAI_API_KEY before running this script.")
     
 if USE_OLLAMA:
     llm_model = OpenAIChatModel(
@@ -52,19 +52,19 @@ if USE_OLLAMA:
         provider=OllamaProvider(base_url='http://localhost:11434/v1')
     )
 else:
-    
+    provider_kwargs = {"api_key": openai_api_key}
+    if udacity_openai_api_key:
+        provider_kwargs["base_url"] = "https://openai.vocareum.com/v1"
+
     llm_model = OpenAIChatModel(
         "gpt-5-nano",
         #"gpt-4o-mini"
-        provider=OpenAIProvider(
-            api_key=openai_api_key,
-            base_url="https://openai.vocareum.com/v1"
-        ),
+        provider=OpenAIProvider(**provider_kwargs),
     )
 
 
 # Create an SQLite database
-db_engine = create_engine("sqlite:///munder_difflin.db")
+db_engine = create_engine(f"sqlite:///{PROJECT_DIR / 'munder_difflin.db'}")
 
 # List containing the different kinds of papers 
 paper_supplies = [
@@ -439,15 +439,11 @@ def get_supplier_delivery_date(input_date_str: str, quantity: int) -> str:
     Returns:
         str: Estimated delivery date in ISO format (YYYY-MM-DD).
     """
-    # Debug log (comment out in production if needed)
-    print(f"FUNC (get_supplier_delivery_date): Calculating for qty {quantity} from date string '{input_date_str}'")
-
     # Attempt to parse the input date
     try:
         input_date_dt = datetime.fromisoformat(input_date_str.split("T")[0])
     except (ValueError, TypeError):
         # Fallback to current date on format error
-        print(f"WARN (get_supplier_delivery_date): Invalid date format '{input_date_str}', using today as base.")
         input_date_dt = datetime.now()
 
     # Determine delivery delay based on quantity
@@ -715,6 +711,26 @@ class RequestOutcome(BaseModel):
     fulfillment: FulfillmentResult | None = None
 
 
+@dataclass
+class InventoryDeps:
+    parsed_items: list[ItemMatch]
+
+
+@dataclass
+class QuoteDeps:
+    parsed_items: list[ItemMatch]
+    inventory_decision: InventoryDecision
+    request_text: str
+    job: str
+    event: str
+
+
+@dataclass
+class FulfillmentDeps:
+    inventory_decision: InventoryDecision
+    quote_total_amount: float
+
+
 def _get_unit_price(item_name: str) -> float | None:
     price_df = pd.read_sql(
         "SELECT unit_price FROM inventory WHERE item_name = :item_name",
@@ -771,6 +787,18 @@ def _extract_json_payload(raw_text: str) -> Any:
     decoder = json.JSONDecoder()
     payload, _ = decoder.raw_decode(text[start:])
     return payload
+
+
+def _encode_payload(payload: Any) -> str:
+    json_bytes = json.dumps(payload).encode("utf-8")
+    return base64.b64encode(json_bytes).decode("utf-8")
+
+
+def _decode_payload(encoded_text: str) -> Any:
+    try:
+        return json.loads(base64.b64decode(encoded_text.encode("utf-8")).decode("utf-8"))
+    except Exception:
+        return _extract_json_payload(encoded_text)
 
 
 # user_request_parsing_prompt = f"""You are an expert in paper products working for a paper company. You are tasked to parse user
@@ -843,18 +871,20 @@ inventory_agent = Agent(
         "return the tool result as structured output. An order can only be fulfilled if every "
         "requested item is either in stock or can be restocked before the requested delivery date."
     ),
+    deps_type=InventoryDeps,
     output_type=PromptedOutput(InventoryDecision),
 )
 
 
-@inventory_agent.tool_plain
-def inventory_analysis(parsed_items_json: str) -> InventoryDecision:
-    parsed_items = [ItemMatch.model_validate(item) for item in _extract_json_payload(parsed_items_json)]
+@inventory_agent.tool
+def inventory_analysis(ctx: RunContext[InventoryDeps]) -> InventoryDecision:
+    parsed_items = ctx.deps.parsed_items
     if not parsed_items:
         raise ModelRetry("No parsed items found.")
 
     request_date = parsed_items[0].request_date
     deliver_by_date = parsed_items[0].deliver_by_date
+    inventory_snapshot = get_all_inventory(request_date)
     can_fulfill_order = True
     needs_restock = False
     decision_items: list[InventoryDecisionItem] = []
@@ -879,7 +909,9 @@ def inventory_analysis(parsed_items_json: str) -> InventoryDecision:
             continue
 
         stock_df = get_stock_level(item.item_name, request_date)
-        current_stock = int(stock_df["current_stock"].iloc[0]) if not stock_df.empty else 0
+        current_stock = int(inventory_snapshot.get(item.item_name, 0))
+        if stock_df.empty:
+            current_stock = 0
         unit_price = _get_unit_price(item.item_name) or 0.0
         shortfall = max(qty - current_stock, 0)
 
@@ -931,6 +963,16 @@ def inventory_analysis(parsed_items_json: str) -> InventoryDecision:
     )
 
 
+@inventory_agent.tool_plain
+def inventory_snapshot(as_of_date: str) -> Dict[str, int]:
+    return get_all_inventory(as_of_date)
+
+
+@inventory_agent.tool_plain
+def cash_balance_tool(as_of_date: str) -> float:
+    return get_cash_balance(as_of_date)
+
+
 quote_agent = Agent(
     llm_model,
     system_prompt=(
@@ -938,14 +980,18 @@ quote_agent = Agent(
         "return a structured quote. The quote explanation should be customer-friendly and should "
         "mention bulk discounts and loyalty discounts when they are applied."
     ),
+    deps_type=QuoteDeps,
     output_type=PromptedOutput(QuoteDraft),
 )
 
 
-@quote_agent.tool_plain
-def build_quote_summary(parsed_items_json: str, inventory_decision_json: str, request_text: str, job: str, event: str) -> QuoteDraft:
-    parsed_items = [ItemMatch.model_validate(item) for item in _extract_json_payload(parsed_items_json)]
-    inventory_decision = InventoryDecision.model_validate(_extract_json_payload(inventory_decision_json))
+@quote_agent.tool
+def build_quote_summary(ctx: RunContext[QuoteDeps]) -> QuoteDraft:
+    parsed_items = ctx.deps.parsed_items
+    inventory_decision = ctx.deps.inventory_decision
+    request_text = ctx.deps.request_text
+    job = ctx.deps.job
+    event = ctx.deps.event
 
     if not inventory_decision.can_fulfill_order:
         unavailable = [item.item_name for item in inventory_decision.items if item.fulfillment_action in {"cannot_fulfill", "item_not_offered"}]
@@ -1002,13 +1048,15 @@ fulfillment_agent = Agent(
         "You are Beaver's Choice fulfillment agent. Always call the finalize_order tool. "
         "If the order cannot be fulfilled, do not create any transactions."
     ),
+    deps_type=FulfillmentDeps,
     output_type=PromptedOutput(FulfillmentResult),
 )
 
 
-@fulfillment_agent.tool_plain
-def finalize_order(inventory_decision_json: str, quote_total_amount: float) -> FulfillmentResult:
-    inventory_decision = InventoryDecision.model_validate(_extract_json_payload(inventory_decision_json))
+@fulfillment_agent.tool
+def finalize_order(ctx: RunContext[FulfillmentDeps]) -> FulfillmentResult:
+    inventory_decision = ctx.deps.inventory_decision
+    quote_total_amount = ctx.deps.quote_total_amount
     if not inventory_decision.can_fulfill_order or quote_total_amount < 0:
         return FulfillmentResult(
             status="cannot_fulfill",
@@ -1069,19 +1117,45 @@ async def process_customer_request(request_text: str, request_date: str, job: st
     user_msg = f"{request_text} (Date of request: {request_date})"
     parsed_result = await request_parser_agent.run(user_msg)
     parsed_items = parsed_result.output
-    parsed_items_json = json.dumps([item.model_dump() for item in parsed_items])
-    inventory_decision = inventory_analysis(parsed_items_json)
-    quote_draft = build_quote_summary(
-        parsed_items_json,
-        inventory_decision.model_dump_json(),
-        request_text,
-        job,
-        event,
+
+    inventory_prompt = (
+        "Analyze whether this order can be fulfilled. "
+        "Use the inventory tools and return only the structured inventory decision."
     )
-    fulfillment = finalize_order(
-        inventory_decision.model_dump_json(),
-        quote_draft.total_amount,
+    inventory_result = await inventory_agent.run(
+        inventory_prompt,
+        deps=InventoryDeps(parsed_items=parsed_items),
     )
+    inventory_decision = inventory_result.output
+
+    quote_prompt = (
+        "Build the customer quote for this request. "
+        "Return only the structured quote draft."
+    )
+    quote_result = await quote_agent.run(
+        quote_prompt,
+        deps=QuoteDeps(
+            parsed_items=parsed_items,
+            inventory_decision=inventory_decision,
+            request_text=request_text,
+            job=job,
+            event=event,
+        ),
+    )
+    quote_draft = quote_result.output
+
+    fulfillment_prompt = (
+        "Finalize the order using the inventory decision and quoted amount. "
+        "Return only the structured fulfillment result."
+    )
+    fulfillment_result = await fulfillment_agent.run(
+        fulfillment_prompt,
+        deps=FulfillmentDeps(
+            inventory_decision=inventory_decision,
+            quote_total_amount=quote_draft.total_amount,
+        ),
+    )
+    fulfillment = fulfillment_result.output
 
     return RequestOutcome(
         total_amount=quote_draft.total_amount,
@@ -1097,18 +1171,18 @@ async def process_customer_request(request_text: str, request_date: str, job: st
     )
 
 
+@orchestrator_agent.tool_plain
+def financial_report_tool(as_of_date: str) -> Dict[str, Any]:
+    return generate_financial_report(as_of_date)
+
+
 import asyncio
 
 
 async def run_test_scenarios():
-        
-    print("Initialising database...")
     init_database(db_engine)
     try:
-        quote_requests_sample = pd.read_csv("quote_requests_sample.csv")
-        # quote_requests_sample["request_date"] = pd.to_datetime(
-        #     quote_requests_sample["request_date"], format="%m/%d/%y", errors="coerce"
-        # )
+        quote_requests_sample = pd.read_csv(PROJECT_DIR / "quote_requests_sample.csv")
         quote_requests_sample["request_date"] = [datetime.strptime(dt, "%m/%d/%y") for dt in quote_requests_sample["request_date"]]
         quote_requests_sample.dropna(subset=["request_date"], inplace=True)
         quote_requests_sample = quote_requests_sample.sort_values("request_date").reset_index(drop=True)
@@ -1122,7 +1196,6 @@ async def run_test_scenarios():
     current_inventory = report["inventory_value"]
 
     results = []
-    debug_results = []
 
     for idx, row in quote_requests_sample.iterrows():
         request_date = row["request_date"].strftime("%Y-%m-%d")
@@ -1132,8 +1205,6 @@ async def run_test_scenarios():
         print(f"Request Date: {request_date}")
         print(f"Cash Balance: ${current_cash:.2f}")
         print(f"Inventory Value: ${current_inventory:.2f}")
-
-        print(row["request"])
 
         orchestrator_prompt = (
             "Process this customer request end to end.\n"
@@ -1150,37 +1221,20 @@ async def run_test_scenarios():
         current_cash = report["cash_balance"]
         current_inventory = report["inventory_value"]
 
-        print(f"Response: {response_output}")
-        print(f"Updated Cash: ${current_cash:.2f}")
-        print(f"Updated Inventory: ${current_inventory:.2f}")
-
         results.append(
             {
                 "request_id": idx + 1,
                 "request_date": request_date,
                 "cash_balance": current_cash,
                 "inventory_value": current_inventory,
-                "response": response_output.model_dump_json(),
                 "response": json.dumps({
                     "fulfillment_status": response_output.fulfillment.status if response_output.fulfillment else None,
                     "summary_comment": response_output.inventory_decision.summary_comment if response_output.inventory_decision else None,
                     "total_amount": response_output.total_amount,
                     "quote_explanation": response_output.quote_explanation,
                 }),
-                    }
+            }
         )
-        # debug_results.append(
-        #     {
-        #         "request_id": idx + 1,
-        #         "request_date": request_date,
-        #         "cash_balance": current_cash,
-        #         "inventory_value": current_inventory,
-        #         "response": response_output.model_dump_json(),
-        #     }
-        # )
-
-
-        await asyncio.sleep(1)
 
     # Final report
     final_date = quote_requests_sample["request_date"].max().strftime("%Y-%m-%d")
@@ -1189,10 +1243,8 @@ async def run_test_scenarios():
     print(f"Final Cash: ${final_report['cash_balance']:.2f}")
     print(f"Final Inventory: ${final_report['inventory_value']:.2f}")
     
-    #print(debug_results)
-
     # Save results
-    pd.DataFrame(results).to_csv("test_results.csv", index=False)
+    pd.DataFrame(results).to_csv(PROJECT_DIR / "test_results.csv", index=False)
     return results
 
 

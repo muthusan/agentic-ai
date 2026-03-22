@@ -10,3 +10,8 @@ Coursework and projects from the Udacity Agentic AI Nanodegree.
 4. `4_multi_agent_systems`
 
 Each folder contains lesson exercises, demos, and project work completed as part of the program.
+
+## Attribution
+All course materials, project descriptions, and starter code are provided by Udacity as part of the Agentic AI Nanodegree.
+This repository is for personal educational purposes only.
+Any content derived from Udacity’s materials is credited to Udacity.
