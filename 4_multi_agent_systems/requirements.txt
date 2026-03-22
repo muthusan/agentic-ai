@@ -1,5 +1,1 @@
-matplotlib
-networkx
-smolagents
-numpy
-sklearn
+
