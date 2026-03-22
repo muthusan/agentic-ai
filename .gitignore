@@ -1,0 +1,21 @@
+.DS_Store
+*.pyc
+__pycache__/
+.ipynb_checkpoints/
+.git_backup_local/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local environment files
+.env
+.env.*
+
+# Generated project artifacts
+3_building_agents/Code/project/starter/chromadb/
+3_building_agents/Code/project/starter/udaplay_output-1.pdf
+3_building_agents/Code/project/starter/udaplay_output-2.pdf
+3_building_agents/Code/project/starter/udaplay_output-2.docx
+3_building_agents/1770064979.tar.gz
