@@ -731,6 +731,19 @@ class FulfillmentDeps:
     quote_total_amount: float
 
 
+@dataclass
+class OrchestratorDeps:
+    request_text: str
+    request_date: str
+    job: str
+    event: str
+    need_size: str
+    parsed_items: list[ItemMatch] | None = None
+    inventory_decision: InventoryDecision | None = None
+    quote_draft: QuoteDraft | None = None
+    fulfillment: FulfillmentResult | None = None
+
+
 def _get_unit_price(item_name: str) -> float | None:
     price_df = pd.read_sql(
         "SELECT unit_price FROM inventory WHERE item_name = :item_name",
@@ -1105,18 +1118,29 @@ def finalize_order(ctx: RunContext[FulfillmentDeps]) -> FulfillmentResult:
 orchestrator_agent = Agent(
     llm_model,
     system_prompt=(
-        "You are Beaver's Choice orchestrator agent. Always call the process_customer_request tool. "
-        "You coordinate the parser, inventory, quote, and fulfillment agents."
+        "You are Beaver's Choice orchestrator agent. Delegate work to specialist agents using your tools. "
+        "Use this order: run_request_parser, run_inventory_specialist, run_quote_specialist, "
+        "run_fulfillment_specialist, then build_request_outcome. "
+        "If a prerequisite result is missing, call the earlier specialist first."
     ),
+    deps_type=OrchestratorDeps,
     output_type=PromptedOutput(RequestOutcome),
 )
 
 
-@orchestrator_agent.tool_plain
-async def process_customer_request(request_text: str, request_date: str, job: str, event: str, need_size: str) -> RequestOutcome:
-    user_msg = f"{request_text} (Date of request: {request_date})"
+@orchestrator_agent.tool
+async def run_request_parser(ctx: RunContext[OrchestratorDeps]) -> list[ItemMatch]:
+    user_msg = f"{ctx.deps.request_text} (Date of request: {ctx.deps.request_date})"
     parsed_result = await request_parser_agent.run(user_msg)
-    parsed_items = parsed_result.output
+    ctx.deps.parsed_items = parsed_result.output
+    return ctx.deps.parsed_items
+
+
+@orchestrator_agent.tool
+async def run_inventory_specialist(ctx: RunContext[OrchestratorDeps]) -> InventoryDecision:
+    parsed_items = ctx.deps.parsed_items
+    if not parsed_items:
+        raise ModelRetry("Call run_request_parser before run_inventory_specialist.")
 
     inventory_prompt = (
         "Analyze whether this order can be fulfilled. "
@@ -1126,7 +1150,18 @@ async def process_customer_request(request_text: str, request_date: str, job: st
         inventory_prompt,
         deps=InventoryDeps(parsed_items=parsed_items),
     )
-    inventory_decision = inventory_result.output
+    ctx.deps.inventory_decision = inventory_result.output
+    return ctx.deps.inventory_decision
+
+
+@orchestrator_agent.tool
+async def run_quote_specialist(ctx: RunContext[OrchestratorDeps]) -> QuoteDraft:
+    parsed_items = ctx.deps.parsed_items
+    inventory_decision = ctx.deps.inventory_decision
+    if not parsed_items:
+        raise ModelRetry("Call run_request_parser before run_quote_specialist.")
+    if not inventory_decision:
+        raise ModelRetry("Call run_inventory_specialist before run_quote_specialist.")
 
     quote_prompt = (
         "Build the customer quote for this request. "
@@ -1137,12 +1172,23 @@ async def process_customer_request(request_text: str, request_date: str, job: st
         deps=QuoteDeps(
             parsed_items=parsed_items,
             inventory_decision=inventory_decision,
-            request_text=request_text,
-            job=job,
-            event=event,
+            request_text=ctx.deps.request_text,
+            job=ctx.deps.job,
+            event=ctx.deps.event,
         ),
     )
-    quote_draft = quote_result.output
+    ctx.deps.quote_draft = quote_result.output
+    return ctx.deps.quote_draft
+
+
+@orchestrator_agent.tool
+async def run_fulfillment_specialist(ctx: RunContext[OrchestratorDeps]) -> FulfillmentResult:
+    inventory_decision = ctx.deps.inventory_decision
+    quote_draft = ctx.deps.quote_draft
+    if not inventory_decision:
+        raise ModelRetry("Call run_inventory_specialist before run_fulfillment_specialist.")
+    if not quote_draft:
+        raise ModelRetry("Call run_quote_specialist before run_fulfillment_specialist.")
 
     fulfillment_prompt = (
         "Finalize the order using the inventory decision and quoted amount. "
@@ -1155,19 +1201,32 @@ async def process_customer_request(request_text: str, request_date: str, job: st
             quote_total_amount=quote_draft.total_amount,
         ),
     )
-    fulfillment = fulfillment_result.output
+    ctx.deps.fulfillment = fulfillment_result.output
+    return ctx.deps.fulfillment
+
+
+@orchestrator_agent.tool
+def build_request_outcome(ctx: RunContext[OrchestratorDeps]) -> RequestOutcome:
+    if not ctx.deps.quote_draft:
+        raise ModelRetry("Call run_quote_specialist before build_request_outcome.")
+    if not ctx.deps.parsed_items:
+        raise ModelRetry("Call run_request_parser before build_request_outcome.")
+    if not ctx.deps.inventory_decision:
+        raise ModelRetry("Call run_inventory_specialist before build_request_outcome.")
+    if not ctx.deps.fulfillment:
+        raise ModelRetry("Call run_fulfillment_specialist before build_request_outcome.")
 
     return RequestOutcome(
-        total_amount=quote_draft.total_amount,
-        quote_explanation=quote_draft.quote_explanation,
+        total_amount=ctx.deps.quote_draft.total_amount,
+        quote_explanation=ctx.deps.quote_draft.quote_explanation,
         request_metadata={
-            "job_type": job,
-            "order_size": need_size,
-            "event_type": event,
+            "job_type": ctx.deps.job,
+            "order_size": ctx.deps.need_size,
+            "event_type": ctx.deps.event,
         },
-        parsed_items=parsed_items,
-        inventory_decision=inventory_decision,
-        fulfillment=fulfillment,
+        parsed_items=ctx.deps.parsed_items,
+        inventory_decision=ctx.deps.inventory_decision,
+        fulfillment=ctx.deps.fulfillment,
     )
 
 
@@ -1207,14 +1266,19 @@ async def run_test_scenarios():
         print(f"Inventory Value: ${current_inventory:.2f}")
 
         orchestrator_prompt = (
-            "Process this customer request end to end.\n"
-            f"request_text={row['request']}\n"
-            f"request_date={request_date}\n"
-            f"job={row['job']}\n"
-            f"event={row['event']}\n"
-            f"need_size={row['need_size']}"
+            "Process this customer request end to end by delegating to the specialist tools "
+            "and then returning the final structured request outcome."
         )
-        response = await orchestrator_agent.run(orchestrator_prompt)
+        response = await orchestrator_agent.run(
+            orchestrator_prompt,
+            deps=OrchestratorDeps(
+                request_text=row["request"],
+                request_date=request_date,
+                job=row["job"],
+                event=row["event"],
+                need_size=row["need_size"],
+            ),
+        )
         response_output = response.output
         
         report = generate_financial_report(request_date)
@@ -1268,4 +1332,5 @@ if __name__ == "__main__":
 
 # for rec in outputs:
 #     print(rec)
+#
     
